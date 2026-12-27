@@ -3,6 +3,7 @@
 The Linux driver for the Apple Magic Mouse, with
 
 - **momentum**: flick, and the page glides on and slows down. A touch or a click stops it.
+- **desktop swipe**: slide two fingers left or right to switch desktops, like on macOS. The desktops follow your fingers.
 - **faster scrolling**: twice the distance of the stock default, adjustable.
 - **a narrower middle button**: the stock driver makes the centre 30 % of the mouse a middle click, which on Linux
   pastes. Here it is 13 %, adjustable, or off.
@@ -36,10 +37,18 @@ with a key you have enrolled, see your distribution's DKMS documentation.
 |---|---|---|
 | `scroll_speed` | 48 | 0 to 63. The stock driver has 32. The steps get bigger towards 63: 56 is twice as fast as 48. |
 | `momentum_ms` | 325 | How long a flick keeps scrolling. 0 turns it off. |
+| `swipe_speed` | 100 | Two-finger swipe between desktops, in percent. 200 needs half the distance, 0 turns it off. |
 | `middle_button_start`, `middle_button_stop` | -150, 150 | Edges of the middle button. The surface goes from -1100 to 1258. |
 | `emulate_3button` | 1 | 0 means no middle button at all. |
 | `scroll_acceleration` | 0 | 1 makes repeated flicks scroll faster. |
 | `emulate_scroll_wheel` | 1 | 0 turns scrolling off, for example when your own program does it. Reconnect the mouse after changing it. |
+
+## Desktop swipe
+
+The driver adds a small virtual touchpad, "Magic Mouse desktop swipe", and turns two fingers that slide sideways into a
+three-finger swipe on it. KDE Plasma 6 and GNOME on Wayland switch desktops with that and need no setup, only a second
+desktop. Other compositors and X11 have to be told what a three-finger swipe does. Not a swipe: one finger resting, a
+button held down, or the mouse itself moving.
 
 ## What the mouse can tell you
 
@@ -65,6 +74,7 @@ Programs can read the same data without this tool: it is a standard Linux multit
 
 - The page under the pointer scrolls. If you move the pointer to another window during the glide, that one goes on.
 - Pressing Ctrl during the glide zooms in most applications, as the driver cannot see the keyboard.
+- If your desktop is set to turn touchpads off while a mouse is connected, the desktop swipe is off too.
 - Tested with a simulated Magic Mouse 2 on every change (`test_driver.py`). The first Magic Mouse and the USB-C model use
   the same code but have not been tried.
 - The module replaces the kernel's driver for the Magic Trackpads too. Nothing was changed for them.
