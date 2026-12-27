@@ -152,7 +152,7 @@ time.sleep(1)
 mouse.report((1, 123, -456, 0x30))
 line = viewer.stdout.readline() if select.select([viewer.stdout], [], [], 5)[0] else ""
 viewer.terminate()
-check("the touches command shows the finger", '"x": 123' in line and '"y": -456' in line, line.strip())
+check("the touches command shows the finger", all(v in line for v in ('"x": 123', '"y": -456', '"size": 80', '"angle": 0')), line.strip())
 mouse.report((1, 123, -456, 0x00))
 
 mouse.swipe(0, 60)

@@ -78,29 +78,31 @@ def find_mouse():
 
 
 def touches():
-    names = {0x30: "size", 0x34: "angle", 0x35: "x", 0x36: "y"}
+    names = {0x39: "id", 0x30: "size", 0x34: "angle", 0x35: "x", 0x36: "y"}
     buttons = {0x110: "left", 0x111: "right", 0x112: "middle"}
     moves = {0: "dx", 1: "dy", 11: "wheel", 12: "hwheel"}
-    fingers, pressed, frame = {}, set(), {}
+    pressed, frame = set(), {}
     event = struct.Struct("llHHi")
     with open(find_mouse(), "rb", buffering=0) as f:
         slot = struct.unpack("6i", fcntl.ioctl(f, 0x8018456F, bytes(24)))[0]  # EVIOCGABS(ABS_MT_SLOT)
+        # The kernel only sends values that changed, so start from what it knows: EVIOCGMTSLOTS
+        slots = [{} for _ in range(16)]
+        for code, name in names.items():
+            values = struct.unpack("I16i", fcntl.ioctl(f, 0x8044450A, struct.pack("I64x", code)))[1:]
+            for finger, value in zip(slots, values):
+                finger[name] = value
         while data := f.read(event.size):
             sec, usec, kind, code, value = event.unpack(data)
             if kind == 3 and code == 0x2F:
                 slot = value
-            elif kind == 3 and code == 0x39:  # tracking id, -1 when the finger lifts
-                fingers.pop(slot, None)
-                if value >= 0:
-                    fingers[slot] = {"id": value}
             elif kind == 3 and code in names:
-                fingers.setdefault(slot, {})[names[code]] = value
+                slots[slot][names[code]] = value
             elif kind == 1 and code in buttons:
                 (pressed.add if value else pressed.discard)(buttons[code])
             elif kind == 2 and code in moves:
                 frame[moves[code]] = frame.get(moves[code], 0) + value
             elif kind == 0:
-                print(json.dumps({"t": round(sec + usec / 1e6, 3), "fingers": list(fingers.values()),
+                print(json.dumps({"t": round(sec + usec / 1e6, 3), "fingers": [s for s in slots if s["id"] >= 0],
                                   "buttons": sorted(pressed), **frame}), flush=True)
                 frame = {}
 
