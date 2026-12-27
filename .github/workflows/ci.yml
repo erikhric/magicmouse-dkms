@@ -1,0 +1,48 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {image: "debian:13", setup: "apt-get update && apt-get install -y make gcc linux-headers-amd64"}
+          - {image: "ubuntu:24.04", setup: "apt-get update && apt-get install -y make gcc linux-headers-generic"}
+          - {image: "fedora:latest", setup: "dnf install -y make gcc kernel-devel"}
+          - {image: "archlinux:latest", setup: "pacman -Syu --noconfirm make gcc linux-headers"}
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ${{ matrix.setup }}
+      - name: Build for every kernel in the image
+        run: |
+          set -e
+          built=0
+          for d in /lib/modules/*/build /usr/src/kernels/*; do
+            [ -d "$d" ] || continue
+            echo "== $d"
+            make KDIR="$d" KCFLAGS=-Werror
+            make KDIR="$d" clean
+            built=1
+          done
+          [ "$built" = 1 ]
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y dkms "linux-headers-$(uname -r)" "linux-modules-extra-$(uname -r)"
+      - run: sudo ./install.sh
+      - run: sudo magicmouse set scroll_speed=48 momentum_ms=325 && cat /etc/modprobe.d/magicmouse.conf
+      - run: sudo python3 test_driver.py
+      - name: No kernel errors
+        if: always()
+        run: |
+          sudo dmesg | tail -40
+          ! sudo dmesg | grep -E "BUG:|Oops|WARNING: CPU|general protection"
+      - name: Remove brings the original driver back
+        run: |
+          sudo ./install.sh --remove
+          ! modinfo -p hid_magicmouse | grep momentum

@@ -1,0 +1,122 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Settings and live touches of the Apple Magic Mouse.
+
+  magicmouse                                 show the settings
+  sudo magicmouse set scroll_speed=52 ...    change them, now and after a reboot
+  sudo magicmouse touches                    print every touch as a line of JSON
+"""
+import fcntl, json, os, re, struct, sys
+
+PARAMS = "/sys/module/hid_magicmouse/parameters/"
+CONF = "/etc/modprobe.d/magicmouse.conf"
+SETTINGS = {  # name: lowest, highest, what it does
+    "scroll_speed": (0, 63, "how far the page moves with the finger"),
+    "momentum_ms": (0, 5000, "how long a flick keeps scrolling, 0 = off"),
+    "scroll_acceleration": (0, 1, "repeated flicks scroll faster"),
+    "emulate_scroll_wheel": (0, 1, "scroll by sliding a finger"),
+    "emulate_3button": (0, 1, "a press in the centre is a middle click"),
+    "middle_button_start": (-1100, 1258, "left edge of the middle button"),
+    "middle_button_stop": (-1100, 1258, "right edge of the middle button"),
+}
+
+
+def saved():
+    try:
+        with open(CONF) as f:
+            text = f.read()
+    except FileNotFoundError:
+        return {}
+    return {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", text) if k in SETTINGS}
+
+
+def parse(args):
+    new = {}
+    for arg in args:
+        name, _, value = arg.partition("=")
+        if name not in SETTINGS:
+            sys.exit(f"unknown setting: {name}. There are: {', '.join(SETTINGS)}")
+        low, high, _ = SETTINGS[name]
+        # A bad value in modprobe.d would keep the whole driver from loading.
+        if not re.fullmatch(r"-?\d+", value) or not low <= int(value) <= high:
+            sys.exit(f"{name} must be a number from {low} to {high}")
+        new[name] = int(value)
+    return new
+
+
+def show():
+    conf = saved()
+    loaded = os.path.isdir(PARAMS)
+    for name, (low, high, what) in SETTINGS.items():
+        value = conf.get(name, "-")
+        if loaded and os.path.exists(PARAMS + name):
+            with open(PARAMS + name) as f:
+                value = f.read().strip().replace("Y", "1").replace("N", "0")
+        print(f"{name:21} {value:>6}   {low} to {high}: {what}")
+    if not loaded:
+        print("\nThe driver is not loaded (no mouse connected). These are the saved settings, - is the default.")
+
+
+def change(args):
+    new = parse(args)
+    values = saved() | new
+    with open(CONF, "w") as f:
+        f.write("options hid_magicmouse " + " ".join(f"{k}={v}" for k, v in values.items()) + "\n")
+    if os.path.isdir(PARAMS):
+        for name, value in new.items():
+            with open(PARAMS + name, "w") as f:
+                f.write(str(value))
+    show()
+
+
+def find_mouse():
+    with open("/proc/bus/input/devices") as f:
+        for device in f.read().split("\n\n"):
+            if re.search(r"Vendor=(004c|05ac) Product=(030d|0269|0323)", device) and "B: ABS=" in device:
+                return "/dev/input/" + re.search(r"event\d+", device)[0]
+    sys.exit("no Magic Mouse connected")
+
+
+def touches():
+    names = {0x30: "size", 0x34: "angle", 0x35: "x", 0x36: "y"}
+    buttons = {0x110: "left", 0x111: "right", 0x112: "middle"}
+    moves = {0: "dx", 1: "dy", 11: "wheel", 12: "hwheel"}
+    fingers, pressed, frame = {}, set(), {}
+    event = struct.Struct("llHHi")
+    with open(find_mouse(), "rb", buffering=0) as f:
+        slot = struct.unpack("6i", fcntl.ioctl(f, 0x8018456F, bytes(24)))[0]  # EVIOCGABS(ABS_MT_SLOT)
+        while data := f.read(event.size):
+            sec, usec, kind, code, value = event.unpack(data)
+            if kind == 3 and code == 0x2F:
+                slot = value
+            elif kind == 3 and code == 0x39:  # tracking id, -1 when the finger lifts
+                fingers.pop(slot, None)
+                if value >= 0:
+                    fingers[slot] = {"id": value}
+            elif kind == 3 and code in names:
+                fingers.setdefault(slot, {})[names[code]] = value
+            elif kind == 1 and code in buttons:
+                (pressed.add if value else pressed.discard)(buttons[code])
+            elif kind == 2 and code in moves:
+                frame[moves[code]] = frame.get(moves[code], 0) + value
+            elif kind == 0:
+                print(json.dumps({"t": round(sec + usec / 1e6, 3), "fingers": list(fingers.values()),
+                                  "buttons": sorted(pressed), **frame}), flush=True)
+                frame = {}
+
+
+if __name__ == "__main__":
+    try:
+        match sys.argv[1:]:
+            case []:
+                show()
+            case ["set", _, *_]:
+                change(sys.argv[2:])
+            case ["touches"]:
+                touches()
+            case _:
+                sys.exit(__doc__.strip())
+    except PermissionError:
+        sys.exit("run it with sudo")
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
