@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y dkms "linux-headers-$(uname -r)"
+      - run: sudo apt-get update && sudo apt-get install -y dkms libinput-tools "linux-headers-$(uname -r)"
       - run: sudo ./install.sh
       - run: sudo magicmouse set scroll_speed=48 momentum_ms=325 && cat /etc/modprobe.d/magicmouse.conf
       - run: sudo python3 test_driver.py

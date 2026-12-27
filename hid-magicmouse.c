@@ -6,7 +6,7 @@
  *   Copyright (c) 2010 Chase Douglas <chase.douglas@canonical.com>
  *
  *   Changed 2026 by Erik Hric: momentum scrolling, faster default scroll,
- *   adjustable middle button. Based on Linux 7.4 development sources.
+ *   adjustable middle button, two-finger desktop swipe. Based on Linux 7.4 development sources.
  */
 
 /*
@@ -58,6 +58,10 @@ static unsigned int momentum_ms = 325;
 module_param(momentum_ms, uint, 0644);
 MODULE_PARM_DESC(momentum_ms, "How long a flick keeps scrolling: time constant in ms, 0 = off");
 
+static unsigned int swipe_speed = 100;
+module_param(swipe_speed, uint, 0644);
+MODULE_PARM_DESC(swipe_speed, "Two-finger swipe between desktops: speed in percent, 0 = off");
+
 static bool report_undeciphered;
 module_param(report_undeciphered, bool, 0644);
 MODULE_PARM_DESC(report_undeciphered, "Report undeciphered multi-touch state field using a MSC_RAW event");
@@ -100,6 +104,17 @@ MODULE_PARM_DESC(report_undeciphered, "Report undeciphered multi-touch state fie
 #define GLIDE_WINDOW_MS 100	/* the finger's speed is measured over this */
 #define GLIDE_STALE_MS 60	/* no movement for this long: the finger rested */
 #define GLIDE_REPORT_MS 8	/* reports closer than this were bunched up */
+
+/* Two fingers that move sideways together become a three-finger swipe on a
+ * virtual touchpad, which is what desktops switch workspaces with. */
+#define SWIPE_START 80		/* units, less than SCROLL_HR_THRESHOLD */
+#define SWIPE_WINDOW_MS 300	/* they have to get that far within this time */
+#define SWIPE_MOUSE_MOVE 20	/* the mouse itself moves: not a swipe */
+#define PAD_FINGERS 3
+#define PAD_SPREAD 600		/* between two fingers */
+#define PAD_RES 45		/* units per mm, about that of the mouse */
+#define PAD_MAX_X 6000
+#define PAD_MAX_Y 1250
 
 /* Touch surface information. Dimension is in hundredths of a mm, min and max
  * are in units. */
@@ -150,6 +165,8 @@ MODULE_PARM_DESC(report_undeciphered, "Report undeciphered multi-touch state fie
  * @glide_timer: Keeps scrolling after the finger has lifted.
  * @glide: Speed of the momentum scroll, 0 when there is none.
  * @drag: Latest positions of the finger that scrolls.
+ * @pad: Virtual touchpad for the desktop swipe, NULL for trackpads.
+ * @swipe: Fingers on the mouse, as bit masks of their tracking IDs.
  */
 struct magicmouse_sc {
 	struct input_dev *input;
@@ -196,6 +213,19 @@ struct magicmouse_sc {
 			short y;
 		} samples[GLIDE_SAMPLES];
 	} drag;
+
+	struct input_dev *pad;
+	struct {
+		u16 down;	/* in the previous report */
+		u16 active;	/* the two or more that swipe, 0: no swipe */
+		u16 used;	/* swiped, so they do not scroll until they lift */
+		struct {
+			ktime_t since;
+			short x0;
+			short y0;
+			short x;
+		} fingers[16];
+	} swipe;
 };
 
 static void magicmouse_drag_sample(struct magicmouse_sc *msc, int id, int x, int y)
@@ -299,6 +329,132 @@ static void magicmouse_glide_tick(struct timer_list *t)
 	mod_timer(&msc->glide_timer, jiffies + msecs_to_jiffies(GLIDE_TICK_MS));
 out:
 	spin_unlock_irqrestore(&msc->lock, flags);
+}
+
+static void magicmouse_pad_report(struct input_dev *pad, bool down, int x)
+{
+	int i;
+
+	x = clamp(x, PAD_SPREAD - PAD_MAX_X, PAD_MAX_X - PAD_SPREAD);
+	for (i = 0; i < PAD_FINGERS; i++) {
+		input_mt_slot(pad, i);
+		input_mt_report_slot_state(pad, MT_TOOL_FINGER, down);
+		if (down) {
+			input_report_abs(pad, ABS_MT_POSITION_X,
+					 x + (i - 1) * PAD_SPREAD);
+			input_report_abs(pad, ABS_MT_POSITION_Y, 0);
+		}
+	}
+	input_mt_sync_frame(pad);
+	input_sync(pad);
+}
+
+/* Runs before the touches of a report are turned into scrolling. */
+static void magicmouse_swipe(struct magicmouse_sc *msc, u8 *tdata, int npoints,
+		bool busy)
+{
+	unsigned int speed = min(READ_ONCE(swipe_speed), 1000U);
+	unsigned long together, left = 0, right = 0;
+	ktime_t now = ktime_get();
+	u16 down = 0;
+	int id, sum = 0;
+
+	if (!msc->pad)
+		return;
+
+	for (; npoints > 0; npoints--, tdata += 8) {
+		int state = tdata[7] & TOUCH_STATE_MASK;
+		int x = (int)((u32)tdata[1] << 28 | (u32)tdata[0] << 20) >> 20;
+		int y = -((int)((u32)tdata[2] << 24 | (u32)tdata[1] << 16) >> 20);
+		int dx, dy;
+
+		id = (tdata[6] << 2 | tdata[5] >> 6) & 0xf;
+		if (state == TOUCH_STATE_NONE)
+			continue;
+		down |= BIT(id);
+		if (!(msc->swipe.down & BIT(id)))
+			msc->swipe.used &= ~BIT(id);
+		if (state == TOUCH_STATE_DRAG)
+			msc->swipe.fingers[id].x = x;
+		if (msc->swipe.active)
+			continue;
+
+		if (state != TOUCH_STATE_DRAG || busy ||
+		    !(msc->swipe.down & BIT(id)) ||
+		    ktime_ms_delta(now, msc->swipe.fingers[id].since) > SWIPE_WINDOW_MS) {
+			msc->swipe.fingers[id].since = now;
+			msc->swipe.fingers[id].x0 = x;
+			msc->swipe.fingers[id].y0 = y;
+			continue;
+		}
+		dx = x - msc->swipe.fingers[id].x0;
+		dy = y - msc->swipe.fingers[id].y0;
+		/* A finger that scrolls up or down keeps doing that. */
+		if (abs(dx) < SWIPE_START || abs(dx) < 2 * abs(dy) ||
+		    msc->touches[id].scroll_y_active ||
+		    msc->swipe.used & BIT(id))
+			continue;
+		if (dx < 0)
+			left |= BIT(id);
+		else
+			right |= BIT(id);
+	}
+	msc->swipe.down = down;
+
+	if (!msc->swipe.active) {
+		together = hweight16(left) > 1 ? left : right;
+		if (!speed || hweight16(together) < 2)
+			return;
+		msc->swipe.active = together;
+		msc->drag.id = -1;
+		msc->glide.speed = 0;
+		/* Land first and move in the next frame, or it is a tap. */
+		magicmouse_pad_report(msc->pad, true, 0);
+	}
+
+	if ((down & msc->swipe.active) != msc->swipe.active) {
+		msc->swipe.active = 0;
+		magicmouse_pad_report(msc->pad, false, 0);
+		return;
+	}
+
+	msc->swipe.used |= down;
+	together = msc->swipe.active;
+	for_each_set_bit(id, &together, 16)
+		sum += msc->swipe.fingers[id].x - msc->swipe.fingers[id].x0;
+	magicmouse_pad_report(msc->pad, true,
+			      sum / (int)hweight16(together) * (int)speed / 100);
+}
+
+static void magicmouse_create_pad(struct magicmouse_sc *msc)
+{
+	struct hid_device *hdev = msc->hdev;
+	struct input_dev *pad = devm_input_allocate_device(&hdev->dev);
+
+	if (!pad)
+		return;
+
+	pad->name = "Magic Mouse desktop swipe";
+	pad->phys = hdev->phys;
+	pad->id.bustype = hdev->bus;
+	pad->id.vendor = hdev->vendor;
+	pad->id.product = hdev->product;
+
+	/* libinput expects a touchpad to have a button. It is never pressed. */
+	input_set_capability(pad, EV_KEY, BTN_LEFT);
+	__set_bit(INPUT_PROP_BUTTONPAD, pad->propbit);
+	input_set_abs_params(pad, ABS_MT_POSITION_X, -PAD_MAX_X, PAD_MAX_X, 0, 0);
+	input_set_abs_params(pad, ABS_MT_POSITION_Y, -PAD_MAX_Y, PAD_MAX_Y, 0, 0);
+	input_abs_set_res(pad, ABS_MT_POSITION_X, PAD_RES);
+	input_abs_set_res(pad, ABS_MT_POSITION_Y, PAD_RES);
+
+	if (input_mt_init_slots(pad, PAD_FINGERS,
+				INPUT_MT_POINTER | INPUT_MT_DROP_UNUSED) ||
+	    input_register_device(pad)) {
+		hid_warn(hdev, "no desktop swipe, could not add its touchpad\n");
+		return;
+	}
+	msc->pad = pad;
 }
 
 static int magicmouse_firm_touch(struct magicmouse_sc *msc)
@@ -415,7 +571,7 @@ static void magicmouse_emit_touch(struct magicmouse_sc *msc, int raw_id, u8 *tda
 	/* If requested, emulate a scroll wheel by detecting small
 	 * vertical touch motions.
 	 */
-	if (emulate_scroll_wheel &&
+	if (emulate_scroll_wheel && !(msc->swipe.used & BIT(id)) &&
 	    input->id.product != USB_DEVICE_ID_APPLE_MAGICTRACKPAD2 &&
 	    input->id.product != USB_DEVICE_ID_APPLE_MAGICTRACKPAD2_USBC) {
 		unsigned long now = jiffies;
@@ -609,17 +765,15 @@ static int __magicmouse_raw_event(struct hid_device *hdev,
 					size);
 			return 0;
 		}
-		msc->ntouches = 0;
-		for (ii = 0; ii < npoints; ii++)
-			magicmouse_emit_touch(msc, ii, data + ii * 8 + 6);
-
-		/* When emulating three-button mode, it is important
-		 * to have the current touch information before
-		 * generating a click event.
-		 */
 		x = (int)(((data[3] & 0x0c) << 28) | (data[1] << 22)) >> 22;
 		y = (int)(((data[3] & 0x30) << 26) | (data[2] << 22)) >> 22;
 		clicks = data[3];
+
+		magicmouse_swipe(msc, data + 6, npoints, clicks & 3 ||
+				 abs(x) + abs(y) > SWIPE_MOUSE_MOVE);
+		msc->ntouches = 0;
+		for (ii = 0; ii < npoints; ii++)
+			magicmouse_emit_touch(msc, ii, data + ii * 8 + 6);
 
 		/* The following bits provide a device specific timestamp. They
 		 * are unused here.
@@ -637,17 +791,15 @@ static int __magicmouse_raw_event(struct hid_device *hdev,
 					size);
 			return 0;
 		}
-		msc->ntouches = 0;
-		for (ii = 0; ii < npoints; ii++)
-			magicmouse_emit_touch(msc, ii, data + ii * 8 + 14);
-
-		/* When emulating three-button mode, it is important
-		 * to have the current touch information before
-		 * generating a click event.
-		 */
 		x = (int)((data[3] << 24) | (data[2] << 16)) >> 16;
 		y = (int)((data[5] << 24) | (data[4] << 16)) >> 16;
 		clicks = data[1];
+
+		magicmouse_swipe(msc, data + 14, npoints, clicks & 3 ||
+				 abs(x) + abs(y) > SWIPE_MOUSE_MOVE);
+		msc->ntouches = 0;
+		for (ii = 0; ii < npoints; ii++)
+			magicmouse_emit_touch(msc, ii, data + ii * 8 + 14);
 
 		/* The following bits provide a device specific timestamp. They
 		 * are unused here.
@@ -1186,6 +1338,11 @@ static int magicmouse_probe(struct hid_device *hdev,
 			    id->product == USB_DEVICE_ID_APPLE_MAGICMOUSE2_USBC)) {
 		schedule_delayed_work(&msc->work, msecs_to_jiffies(500));
 	}
+
+	if (id->product == USB_DEVICE_ID_APPLE_MAGICMOUSE ||
+	    id->product == USB_DEVICE_ID_APPLE_MAGICMOUSE2 ||
+	    id->product == USB_DEVICE_ID_APPLE_MAGICMOUSE2_USBC)
+		magicmouse_create_pad(msc);
 
 	/*
 	 * Query the Bluetooth Magic Trackpad USB-C battery as done for USB.

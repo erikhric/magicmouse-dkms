@@ -13,6 +13,7 @@ CONF = "/etc/modprobe.d/magicmouse.conf"
 SETTINGS = {  # name: lowest, highest, what it does
     "scroll_speed": (0, 63, "how far the page moves with the finger"),
     "momentum_ms": (0, 5000, "how long a flick keeps scrolling, 0 = off"),
+    "swipe_speed": (0, 1000, "two-finger swipe between desktops, in percent, 0 = off"),
     "scroll_acceleration": (0, 1, "repeated flicks scroll faster"),
     "emulate_scroll_wheel": (0, 1, "scroll by sliding a finger"),
     "emulate_3button": (0, 1, "a press in the centre is a middle click"),
@@ -72,7 +73,7 @@ def change(args):
 def find_mouse():
     with open("/proc/bus/input/devices") as f:
         for device in f.read().split("\n\n"):
-            if re.search(r"Vendor=(004c|05ac) Product=(030d|0269|0323)", device) and "B: ABS=" in device:
+            if re.search(r"Vendor=(004c|05ac) Product=(030d|0269|0323)", device) and "B: REL=" in device and "B: ABS=" in device:
                 return "/dev/input/" + re.search(r"event\d+", device)[0]
     sys.exit("no Magic Mouse connected")
 

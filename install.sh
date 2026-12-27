@@ -3,15 +3,19 @@
 # sudo ./install.sh --remove   go back to the driver your distribution ships
 set -eu
 cd "$(dirname "$0")"
-name=magicmouse; version=1.0; src=/usr/src/$name-$version
+name=magicmouse; version=1.1; src=/usr/src/$name-$version
 
 [ "$(id -u)" = 0 ] || { echo "run it with sudo" >&2; exit 1; }
 command -v dkms >/dev/null || { echo "install dkms and your kernel's headers first, see README.md" >&2; exit 1; }
 
-if [ -n "$(dkms status "$name/$version")" ]; then dkms remove "$name/$version" --all; fi
+for old in /usr/src/$name-[0-9]*; do
+	[ -d "$old" ] || continue
+	v=${old#"/usr/src/$name-"}
+	if [ -n "$(dkms status "$name/$v")" ]; then dkms remove "$name/$v" --all; fi
+	rm -rf "$old"
+done
 
 if [ "${1:-}" = --remove ]; then
-	rm -rf "$src"
 	rm -f /usr/local/bin/magicmouse /etc/modprobe.d/magicmouse.conf
 else
 	mkdir -p "$src"
